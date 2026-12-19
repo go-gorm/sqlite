@@ -196,6 +196,36 @@ func TestMigratorStringTableName(t *testing.T) {
 	}
 }
 
+func TestAlterColumnPreservesGeneratedColumns(t *testing.T) {
+	type Item struct {
+		Label string
+	}
+	db := openRecreateTestDB(t, "alter_generated")
+	if err := db.Exec(`CREATE TABLE items (
+		a INTEGER, b INTEGER, label TEXT, note TEXT DEFAULT 'AS (example)',
+		total INTEGER AS (a + b) STORED, diff INTEGER AS(a - b) VIRTUAL
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO items (a, b, label, note) VALUES (10, 20, 'x', 'keep')").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().AlterColumn(&Item{}, "Label"); err != nil {
+		t.Fatalf("AlterColumn: %v", err)
+	}
+	if err := db.Exec("UPDATE items SET a = 30").Error; err != nil {
+		t.Fatal(err)
+	}
+	var total, diff int
+	var note string
+	if err := db.Raw("SELECT total, diff, note FROM items").Row().Scan(&total, &diff, &note); err != nil {
+		t.Fatal(err)
+	}
+	if total != 50 || diff != 10 || note != "keep" {
+		t.Errorf("got (%d, %d, %q), want (50, 10, %q)", total, diff, note, "keep")
+	}
+}
+
 func openRecreateTestDB(t *testing.T, name string) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})

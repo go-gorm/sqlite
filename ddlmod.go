@@ -22,6 +22,8 @@ var (
 	columnRegexp       = regexp.MustCompile(fmt.Sprintf(`^[%v\[]?([\p{L}\p{N}_]+)[%v\]]?\s+(\w+(?:\([^)]*\))?)(.*)$`, sqliteSeparator, sqliteSeparator))
 	defaultValueRegexp = regexp.MustCompile(`(?i) DEFAULT \(?(.+)?\)?( |COLLATE|GENERATED|$)`)
 	typeSizeRegexp     = regexp.MustCompile(`\((\d+)\s*(?:,\s*(\d+))?\)$`)
+	quotedOrComment    = regexp.MustCompile("(?s)'[^']*'|\"[^\"]*\"|`[^`]*`|\\[[^]]*\\]|--[^\\n]*|/\\*.*?\\*/")
+	generatedRegexp    = regexp.MustCompile(`(?i)(?:^|[\s)])AS\s*\(`)
 )
 
 type ddl struct {
@@ -272,9 +274,12 @@ func (d *ddl) getColumns() []string {
 
 	for _, f := range d.fields {
 		fUpper := strings.ToUpper(f)
-		if strings.HasPrefix(fUpper, "PRIMARY KEY") ||
-			strings.HasPrefix(fUpper, "FOREIGN KEY") ||
-			strings.Contains(fUpper, "GENERATED ALWAYS AS") {
+		if strings.HasPrefix(fUpper, "PRIMARY KEY") || strings.HasPrefix(fUpper, "FOREIGN KEY") {
+			continue
+		}
+
+		// GENERATED ALWAYS is optional. Ignore AS (...) in quoted text and comments.
+		if generatedRegexp.MatchString(quotedOrComment.ReplaceAllString(f, " ")) {
 			continue
 		}
 
