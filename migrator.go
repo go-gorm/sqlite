@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -80,7 +81,7 @@ func (m Migrator) HasColumn(value interface{}, name string) bool {
 
 func (m Migrator) AlterColumn(value interface{}, name string) error {
 	return m.RunWithoutForeignKey(func() error {
-		return m.recreateTable(value, nil, func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
+		return m.recreateTable(value, nil, false, func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
 			if stmt.Schema == nil {
 				return nil, nil, fmt.Errorf("failed to alter field with name %v: model with schema is required", name)
 			}
@@ -164,7 +165,7 @@ func (m Migrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
 
 func (m Migrator) DropColumn(value interface{}, name string) error {
 	return m.RunWithoutForeignKey(func() error {
-		return m.recreateTable(value, nil, func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
+		return m.recreateTable(value, nil, false, func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
 			if stmt.Schema != nil {
 				if field := stmt.Schema.LookUpField(name); field != nil {
 					name = field.DBName
@@ -183,7 +184,7 @@ func (m Migrator) CreateConstraint(value interface{}, name string) error {
 	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
 		constraint, table := m.GuessConstraintInterfaceAndTable(stmt, name)
 
-		return m.recreateTable(value, &table,
+		return m.recreateConstraintTable(value, &table,
 			func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
 				var (
 					constraintName   string
@@ -211,12 +212,54 @@ func (m Migrator) DropConstraint(value interface{}, name string) error {
 			name = constraint.GetName()
 		}
 
-		return m.recreateTable(value, &table,
+		return m.recreateConstraintTable(value, &table,
 			func(ddl *ddl, stmt *gorm.Statement) (*ddl, []interface{}, error) {
 				ddl.removeConstraint(name)
 				return ddl, nil, nil
 			})
 	})
+}
+
+// Dropping the old table would fire ON DELETE actions on its children.
+// PRAGMA foreign_keys is connection-local and cannot change in a transaction.
+func (m Migrator) recreateConstraintTable(
+	value interface{}, table *string,
+	change func(*ddl, *gorm.Statement) (*ddl, []interface{}, error),
+) error {
+	rebuild := func(db *gorm.DB) (err error) {
+		m.DB = db.Session(&gorm.Session{})
+		var checkForeignKeys bool
+		if err := m.DB.Raw("PRAGMA foreign_keys").Row().Scan(&checkForeignKeys); err != nil {
+			return err
+		}
+		if checkForeignKeys {
+			defer func() {
+				// Restore the setting even if the caller canceled the migration.
+				ctx := context.WithoutCancel(m.DB.Statement.Context)
+				if restoreErr := m.DB.WithContext(ctx).Exec("PRAGMA foreign_keys = ON").Error; restoreErr != nil {
+					err = errors.Join(err, restoreErr)
+				}
+			}()
+			if err := m.DB.Exec("PRAGMA foreign_keys = OFF").Error; err != nil {
+				return err
+			}
+			var enabled bool
+			if err := m.DB.Raw("PRAGMA foreign_keys").Row().Scan(&enabled); err != nil {
+				return err
+			}
+			if enabled {
+				return errors.New("cannot rebuild table constraints with foreign keys enabled inside a transaction")
+			}
+		}
+		return m.recreateTable(value, table, checkForeignKeys, change)
+	}
+
+	switch m.DB.Statement.ConnPool.(type) {
+	case *sql.Conn, gorm.TxCommitter:
+		return rebuild(m.DB)
+	default:
+		return m.DB.Connection(rebuild)
+	}
 }
 
 func (m Migrator) HasConstraint(value interface{}, name string) bool {
@@ -398,7 +441,7 @@ func (m Migrator) getRawDDL(table string) (string, error) {
 }
 
 func (m Migrator) recreateTable(
-	value interface{}, tablePtr *string,
+	value interface{}, tablePtr *string, checkForeignKeys bool,
 	getCreateSQL func(ddl *ddl, stmt *gorm.Statement) (sql *ddl, sqlArgs []interface{}, err error),
 ) error {
 	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
@@ -481,6 +524,16 @@ func (m Migrator) recreateTable(
 						continue
 					}
 					return err
+				}
+			}
+			// A new foreign key must still reject existing orphaned rows.
+			if checkForeignKeys {
+				var invalid bool
+				if err := tx.Raw("SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_check(?))", table).Row().Scan(&invalid); err != nil {
+					return err
+				}
+				if invalid {
+					return gorm.ErrForeignKeyViolated
 				}
 			}
 			return nil
