@@ -1,8 +1,11 @@
 package sqlite
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -264,6 +267,131 @@ func TestCreateConstraintPlaceholder(t *testing.T) {
 	}
 	if !db.Migrator().HasConstraint(&ConstraintChild{}, "fk_constraint_children_parent") {
 		t.Error("foreign key constraint missing after AutoMigrate")
+	}
+}
+
+func TestCreateConstraintRejectsOrphan(t *testing.T) {
+	db := openRecreateTestDB(t, "constraint_orphan")
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys = ON",
+		"CREATE TABLE constraint_parents (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE constraint_children (id INTEGER PRIMARY KEY, parent_id INTEGER)",
+		"INSERT INTO constraint_children VALUES (1, 42)",
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	const fk = "fk_constraint_children_parent"
+	if err := db.Migrator().CreateConstraint(&ConstraintChild{}, fk); !errors.Is(err, gorm.ErrForeignKeyViolated) {
+		t.Fatalf("expected foreign key violation, got %v", err)
+	}
+	if db.Migrator().HasConstraint(&ConstraintChild{}, fk) {
+		t.Fatal("failed constraint was not rolled back")
+	}
+}
+
+func TestConstraintRebuildForeignKeys(t *testing.T) {
+	type Parent struct {
+		ID  int `gorm:"primaryKey;autoIncrement:false"`
+		Age int `gorm:"check:chk_age,age >= 0"`
+	}
+	for _, tt := range []struct {
+		name        string
+		foreignKeys int
+		wantErr     bool
+	}{
+		{"create", 1, false},
+		{"drop", 1, false},
+		{"auto", 1, false},
+		{"already_off", 0, false},
+		{"invalid_data", 1, true},
+		{"outer_transaction", 1, true},
+		{"outer_transaction_off", 0, false},
+		{"pinned_connection", 1, false},
+		{"canceled", 1, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := openRecreateTestDB(t, "constraint_rebuild_"+tt.name)
+			pool, err := db.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool.SetMaxOpenConns(1)
+			parentDDL := "CREATE TABLE parents (id INTEGER PRIMARY KEY, age INTEGER)"
+			if tt.name == "drop" {
+				parentDDL = "CREATE TABLE parents (id INTEGER PRIMARY KEY, age INTEGER, CONSTRAINT chk_age CHECK (age >= 0))"
+			}
+			for _, stmt := range []string{
+				parentDDL,
+				"CREATE TABLE children (parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE)",
+				"CREATE TABLE refs (parent_id INTEGER REFERENCES parents(id) ON DELETE SET NULL)",
+				"INSERT INTO parents VALUES (1, 21)",
+				"INSERT INTO children VALUES (1)",
+				"INSERT INTO refs VALUES (1)",
+			} {
+				if err := db.Exec(stmt).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.foreignKeys == 1 {
+				if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			create := func(tx *gorm.DB) error {
+				return tx.Migrator().CreateConstraint(&Parent{}, "chk_age")
+			}
+			tx := db.WithContext(ctx)
+			switch tt.name {
+			case "drop":
+				err = tx.Migrator().DropConstraint(&Parent{}, "chk_age")
+			case "auto":
+				err = tx.AutoMigrate(&Parent{})
+			case "invalid_data":
+				if err := db.Exec("UPDATE parents SET age = -1").Error; err != nil {
+					t.Fatal(err)
+				}
+				err = create(tx)
+			case "outer_transaction", "outer_transaction_off":
+				err = tx.Transaction(create)
+			case "pinned_connection":
+				err = tx.Connection(create)
+			case "canceled":
+				if err := db.Callback().Raw().After("gorm:raw").Register("test:cancel", func(tx *gorm.DB) {
+					if tx.Statement.SQL.String() == "PRAGMA foreign_keys = OFF" {
+						cancel()
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				err = create(tx)
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("expected cancellation, got %v", err)
+				}
+			default:
+				err = create(tx)
+			}
+			if (err != nil) != tt.wantErr || errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("migration error = %v, wantErr = %v", err, tt.wantErr)
+			}
+			var enabled, children, refs int
+			if err := db.Raw("PRAGMA foreign_keys").Row().Scan(&enabled); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Raw("SELECT (SELECT count(*) FROM children), (SELECT count(*) FROM refs WHERE parent_id = 1)").Row().Scan(&children, &refs); err != nil {
+				t.Fatal(err)
+			}
+			if enabled != tt.foreignKeys || children != 1 || refs != 1 {
+				t.Errorf("foreign_keys = %d, children = %d, linked refs = %d", enabled, children, refs)
+			}
+			if got, want := db.Migrator().HasConstraint(&Parent{}, "chk_age"), !tt.wantErr && tt.name != "drop"; got != want {
+				t.Errorf("HasConstraint = %t, want %t", got, want)
+			}
+		})
 	}
 }
 
