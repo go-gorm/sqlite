@@ -450,6 +450,21 @@ func TestGetColumns(t *testing.T) {
 			columns: []string{"`ID`", "`LastName`", "`FirstName`"},
 		},
 		{
+			name:    "generated_column_shorthand",
+			ddl:     "CREATE TABLE t (a int, b AS(a+1), c int as (a+2) STORED, d int GENERATED  ALWAYS AS\n(a+3) VIRTUAL)",
+			columns: []string{"`a`"},
+		},
+		{
+			name:    "generated_column_lookalikes",
+			ddl:     `CREATE TABLE t (a text DEFAULT 'it''s AS (x)', b text DEFAULT "GENERATED ALWAYS AS (y)", c alias(10))`,
+			columns: []string{"`a`", "`b`", "`c`"},
+		},
+		{
+			name:    "generated_column_comments",
+			ddl:     "CREATE TABLE t (a int /* AS (x) */, b int AS /* value */ (a*2))",
+			columns: []string{"`a`"},
+		},
+		{
 			name: "with_new_line",
 			ddl: `CREATE TABLE "tb_sys_role_menu__temp" (
   "id" integer  PRIMARY KEY AUTOINCREMENT,
